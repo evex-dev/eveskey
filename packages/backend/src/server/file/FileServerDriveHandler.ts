@@ -4,7 +4,7 @@
  */
 
 import * as fs from 'node:fs';
-import rename from 'rename';
+import { join, parse } from 'node:path';
 import type { Config } from '@/config.js';
 import type { IImageStreamable } from '@/core/ImageProcessingService.js';
 import { contentDisposition } from '@/misc/content-disposition.js';
@@ -85,7 +85,6 @@ export class FileServerDriveHandler {
 				attachStreamCleanup(image.data, file.cleanup);
 
 				reply.header('Content-Type', getSafeContentType(image.type));
-				reply.header('Content-Length', file.file.size);
 				reply.header('Cache-Control', 'max-age=31536000, immutable');
 				reply.header('Content-Disposition',
 					contentDisposition(
@@ -97,15 +96,15 @@ export class FileServerDriveHandler {
 			}
 
 			if (file.fileRole !== 'original') {
-				const filename = rename(file.filename, {
-					suffix: file.fileRole === 'thumbnail' ? '-thumb' : '-web',
-					extname: file.ext ? `.${file.ext}` : '.unknown',
-				}).toString();
+				const { dir, name } = parse(file.filename);
+				const suffix = file.fileRole === 'thumbnail' ? 'thumb' : 'web';
+				const filename = join(dir, `${name}-${suffix}.${file.ext || 'unknown'}`);
 
 				setFileResponseHeaders(reply, { mime: file.mime, filename });
-				return handleRangeRequest(reply, request.headers.range as string | undefined, file.file.size, file.path);
+				const size = (await fs.promises.stat(file.path)).size;
+				return handleRangeRequest(reply, request.headers.range as string | undefined, size, file.path);
 			} else {
-				setFileResponseHeaders(reply, { mime: file.file.type, filename: file.filename, size: file.file.size });
+				setFileResponseHeaders(reply, { mime: file.file.type, filename: file.filename });
 				return handleRangeRequest(reply, request.headers.range as string | undefined, file.file.size, file.path);
 			}
 		} catch (e) {

@@ -6,12 +6,12 @@
 process.env.NODE_ENV = 'test';
 
 import { setTimeout } from 'node:timers/promises';
-import { describe, jest } from '@jest/globals';
-import { ModuleMocker } from 'jest-mock';
+import { describe, beforeEach, afterEach, test, expect, vi } from 'vitest';
+import type { Mocked } from 'vitest';
+import { mock, mockDeep } from 'vitest-mock-extended';
+import type { ChainableCommander, Redis } from 'ioredis';
 import { Test } from '@nestjs/testing';
-import * as lolex from '@sinonjs/fake-timers';
 import type { TestingModule } from '@nestjs/testing';
-import type { MockMetadata } from 'jest-mock';
 import { GlobalModule } from '@/GlobalModule.js';
 import { RoleService } from '@/core/RoleService.js';
 import {
@@ -28,13 +28,13 @@ import { MetaService } from '@/core/MetaService.js';
 import { genAidx } from '@/misc/id/aidx.js';
 import { CacheService } from '@/core/CacheService.js';
 import { IdService } from '@/core/IdService.js';
+import { FanoutTimelineService } from '@/core/FanoutTimelineService.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
+import type { Packed } from '@/misc/json-schema.js';
 import { secureRndstr } from '@/misc/secure-rndstr.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { RoleCondFormulaValue } from '@/models/Role.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
-
-const moduleMocker = new ModuleMocker(global);
 
 describe('RoleService', () => {
 	let app: TestingModule;
@@ -42,9 +42,8 @@ describe('RoleService', () => {
 	let usersRepository: UsersRepository;
 	let rolesRepository: RolesRepository;
 	let roleAssignmentsRepository: RoleAssignmentsRepository;
-	let meta: jest.Mocked<MiMeta>;
-	let notificationService: jest.Mocked<NotificationService>;
-	let clock: lolex.InstalledClock;
+	let meta: Mocked<MiMeta>;
+	let notificationService: Mocked<NotificationService>;
 
 	async function createUser(data: Partial<MiUser> = {}) {
 		const un = secureRndstr(16);
@@ -103,12 +102,7 @@ describe('RoleService', () => {
 	}
 
 	beforeEach(async () => {
-		clock = lolex.install({
-			// https://github.com/sinonjs/sinon/issues/2620
-			toFake: Object.keys(lolex.timers).filter((key) => !['nextTick', 'queueMicrotask'].includes(key)) as lolex.FakeMethod[],
-			now: new Date(),
-			shouldClearNativeTimers: true,
-		});
+		vi.useFakeTimers({ now: new Date() });
 
 		app = await Test.createTestingModule({
 			imports: [
@@ -123,7 +117,7 @@ describe('RoleService', () => {
 				{
 					provide: NotificationService,
 					useFactory: () => ({
-						createNotification: jest.fn(),
+						createNotification: vi.fn(),
 					}),
 				},
 				{
@@ -134,12 +128,10 @@ describe('RoleService', () => {
 		})
 			.useMocker((token) => {
 				if (token === MetaService) {
-					return { fetch: jest.fn() };
+					return { fetch: vi.fn() };
 				}
 				if (typeof token === 'function') {
-					const mockMetadata = moduleMocker.getMetadata(token) as MockMetadata<any, any>;
-					const Mock = moduleMocker.generateFromMetadata(mockMetadata);
-					return new Mock();
+					return mockDeep<typeof token>();
 				}
 			})
 			.compile();
@@ -151,19 +143,19 @@ describe('RoleService', () => {
 		rolesRepository = app.get<RolesRepository>(DI.rolesRepository);
 		roleAssignmentsRepository = app.get<RoleAssignmentsRepository>(DI.roleAssignmentsRepository);
 
-		meta = app.get<MiMeta>(DI.meta) as jest.Mocked<MiMeta>;
-		notificationService = app.get<NotificationService>(NotificationService) as jest.Mocked<NotificationService>;
+		meta = app.get<MiMeta>(DI.meta) as Mocked<MiMeta>;
+		notificationService = app.get<NotificationService>(NotificationService) as Mocked<NotificationService>;
 
 		await roleService.onModuleInit();
 	});
 
 	afterEach(async () => {
-		clock.uninstall();
+		vi.useRealTimers();
 
 		/**
 		 * Delete meta and roleAssignment first to avoid deadlock due to schema dependencies
 		 * https://github.com/misskey-dev/misskey/issues/16783
-		 */ 
+		 */
 		await app.get(DI.metasRepository).createQueryBuilder().delete().execute();
 		await roleAssignmentsRepository.createQueryBuilder().delete().execute();
 		await Promise.all([
@@ -226,6 +218,65 @@ describe('RoleService', () => {
 			const roles = await roleService.getUserRoles(user.id);
 			expect(roles.some(r => r.id === manualRole.id)).toBe(true);
 			expect(roles.some(r => r.id === conditionalRole.id)).toBe(true);
+		});
+	});
+
+	describe('addNoteToRoleTimeline', () => {
+		function setup(roles: MiRole[]) {
+			const getUserRoles = vi.spyOn(roleService, 'getUserRoles').mockResolvedValue(roles);
+			const pipeline = mock<ChainableCommander>();
+			const createPipeline = vi.spyOn(app.get<Redis>(DI.redisForTimelines), 'pipeline').mockReturnValue(pipeline);
+			const push = app.get(FanoutTimelineService).push;
+			const publish = vi.spyOn(app.get(GlobalEventService), 'publishRoleTimelineStream').mockImplementation(() => {});
+			return { getUserRoles, pipeline, createPipeline, push, publish };
+		}
+
+		test('全体公開以外のノートはロールの取得も配信もしない', async () => {
+			const { getUserRoles, createPipeline, push, publish } = setup([]);
+
+			for (const visibility of ['home', 'followers', 'specified'] as const) {
+				await roleService.addNoteToRoleTimeline(mock<Packed<'Note'>>({ visibility }));
+			}
+
+			expect(getUserRoles).not.toHaveBeenCalled();
+			expect(createPipeline).not.toHaveBeenCalled();
+			expect(push).not.toHaveBeenCalled();
+			expect(publish).not.toHaveBeenCalled();
+		});
+
+		test('タイムラインを公開している公開ロールがなければパイプラインを作成しない', async () => {
+			const { createPipeline, push, publish } = setup([
+				mock<MiRole>({ isPublic: false, isExplorable: true }),
+				mock<MiRole>({ isPublic: true, isExplorable: false }),
+			]);
+
+			await roleService.addNoteToRoleTimeline(mock<Packed<'Note'>>({ visibility: 'public' }));
+
+			expect(createPipeline).not.toHaveBeenCalled();
+			expect(push).not.toHaveBeenCalled();
+			expect(publish).not.toHaveBeenCalled();
+		});
+
+		test('全体公開ノートを対象ロールのタイムラインにだけ保存・配信する', async () => {
+			const note = mock<Packed<'Note'>>({ id: 'note', userId: 'user', visibility: 'public' });
+			const { getUserRoles, pipeline, createPipeline, push, publish } = setup([
+				mock<MiRole>({ id: 'a', isPublic: true, isExplorable: true }),
+				mock<MiRole>({ id: 'b', isPublic: false, isExplorable: true }),
+				mock<MiRole>({ id: 'c', isPublic: true, isExplorable: false }),
+				mock<MiRole>({ id: 'd', isPublic: true, isExplorable: true }),
+			]);
+
+			await roleService.addNoteToRoleTimeline(note);
+
+			expect(getUserRoles).toHaveBeenCalledExactlyOnceWith(note.userId);
+			expect(createPipeline).toHaveBeenCalledOnce();
+			expect(push).toHaveBeenCalledTimes(2);
+			expect(publish).toHaveBeenCalledTimes(2);
+			for (const id of ['a', 'd']) {
+				expect(push).toHaveBeenCalledWith(`roleTimeline:${id}`, note.id, 1000, pipeline);
+				expect(publish).toHaveBeenCalledWith(id, 'note', note);
+			}
+			expect(pipeline.exec).toHaveBeenCalledOnce();
 		});
 	});
 
@@ -327,7 +378,7 @@ describe('RoleService', () => {
 			const result = await roleService.getUserPolicies(user.id);
 			expect(result.canManageCustomEmojis).toBe(true);
 
-			clock.tick('25:00:00');
+			vi.advanceTimersByTime(1000 * 60 * 60 * 25);
 
 			const resultAfter25h = await roleService.getUserPolicies(user.id);
 			expect(resultAfter25h.canManageCustomEmojis).toBe(false);
@@ -335,7 +386,7 @@ describe('RoleService', () => {
 			await roleService.assign(user.id, role.id);
 
 			// ストリーミング経由で反映されるまでちょっと待つ
-			clock.uninstall();
+			vi.useRealTimers();
 			await setTimeout(100);
 
 			const resultAfter25hAgain = await roleService.getUserPolicies(user.id);
@@ -442,7 +493,7 @@ describe('RoleService', () => {
 			expect(rolesBefore.some(r => r.id === roleExpired.id)).toBe(false);
 
 			// 時間経過で roleNotExpired を失効させる
-			clock.tick('02:00:00');
+			vi.advanceTimersByTime(1000 * 60 * 60 * 2);
 			const rolesAfter = await roleService.getUserBadgeRoles(user.id);
 			expect(rolesAfter.some(r => r.id === roleNoExpiry.id)).toBe(true);
 			expect(rolesAfter.some(r => r.id === roleNotExpired.id)).toBe(false);
@@ -698,6 +749,19 @@ describe('RoleService', () => {
 			await createUser(); // create user to ensure not empty db
 			const adminIds = await roleService.getAdministratorIds();
 			expect(adminIds).toHaveLength(0);
+		});
+
+		test('should not include duplicate user IDs if a user has multiple administrator roles', async () => {
+			const adminUser = await createUser();
+			const adminRole1 = await createRole({ name: 'admin1', isAdministrator: true });
+			const adminRole2 = await createRole({ name: 'admin2', isAdministrator: true });
+
+			await roleService.assign(adminUser.id, adminRole1.id);
+			await roleService.assign(adminUser.id, adminRole2.id);
+
+			const adminIds = await roleService.getAdministratorIds();
+
+			expect(adminIds).toEqual([adminUser.id]);
 		});
 
 		// TODO: rootユーザーは現在実装に含まれていないため、テストもそれに倣う
@@ -1142,7 +1206,7 @@ describe('RoleService', () => {
 
 			await roleService.assign(user.id, role.id);
 
-			clock.uninstall();
+			vi.useRealTimers();
 			await setTimeout(100);
 
 			const assignments = await roleAssignmentsRepository.find({
@@ -1170,7 +1234,7 @@ describe('RoleService', () => {
 
 			await roleService.assign(user.id, role.id);
 
-			clock.uninstall();
+			vi.useRealTimers();
 			await setTimeout(100);
 
 			const assignments = await roleAssignmentsRepository.find({

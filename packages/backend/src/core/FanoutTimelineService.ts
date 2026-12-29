@@ -36,7 +36,7 @@ export type FanoutTimelineName = (
 	| `channelTimeline:${string}` // replies are included
 
 	// role timelines
-	| `roleTimeline:${string}` // any notes are included
+	| `roleTimeline:${string}` // only public notes are included
 );
 
 @Injectable()
@@ -111,5 +111,10 @@ export class FanoutTimelineService {
 	@bindThis
 	public purge(name: FanoutTimelineName) {
 		return this.redisForTimelines.del('list:' + name);
+	}
+
+	@bindThis
+	public remove(name: FanoutTimelineName, id: string) {
+		return this.redisForTimelines.lrem('list:' + name, 1, id);
 	}
 }

@@ -3,40 +3,25 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promises as fsp, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { promises as fsp } from 'node:fs';
 import { languages } from 'i18n/const';
 import { Injectable, Inject } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
 import { htmlSafeJsonStringify } from '@/misc/json-stringify-html-safe.js';
 import { MetaEntityService } from '@/core/entities/MetaEntityService.js';
-import type { FastifyReply } from 'fastify';
-import type { Manifest } from 'vite';
 import type { Config } from '@/config.js';
 import type { MiMeta } from '@/models/Meta.js';
+import type { FastifyReply } from 'fastify';
+import type { Manifest, ManifestChunk } from 'vite';
 import type { CommonData, ViteFiles } from './views/_.js';
-
-const _filename = fileURLToPath(import.meta.url);
-const _dirname = dirname(_filename);
-
-let rootDir = _dirname;
-// 見つかるまで上に遡る
-while (!existsSync(resolve(rootDir, 'packages'))) {
-	const parentDir = dirname(rootDir);
-	if (parentDir === rootDir) {
-		throw new Error('Cannot find root directory');
-	}
-	rootDir = parentDir;
-}
-
-const frontendViteBuilt = resolve(rootDir, 'built/_frontend_vite_');
-const frontendEmbedViteBuilt = resolve(rootDir, 'built/_frontend_embed_vite_');
 
 @Injectable()
 export class HtmlTemplateService {
-	private frontendAssetsFetched = false;
+	private frontendAssetsReady?: Promise<void>;
+	private readonly frontendViteBuilt: string;
+	private readonly frontendEmbedViteBuilt: string;
 	public frontendViteFiles: ViteFiles | null = null;
 	public frontendBootloaderJs: string | null = null;
 	public frontendBootloaderCss: string | null = null;
@@ -53,52 +38,38 @@ export class HtmlTemplateService {
 
 		private metaEntityService: MetaEntityService,
 	) {
+		this.frontendViteBuilt = resolve(this.config.rootDir, 'built/_frontend_vite_');
+		this.frontendEmbedViteBuilt = resolve(this.config.rootDir, 'built/_frontend_embed_vite_');
 	}
 
 	// 初期ロードで読み込むべきファイルのパスを収集する。
 	// See https://ja.vite.dev/guide/backend-integration
 	@bindThis
 	private collectViteAssetFiles(manifest: Manifest): ViteFiles {
-		const entryFile = Object.values(manifest).find((chunk) => chunk.isEntry);
+		const entryFile = Object.values(manifest).find(chunk => chunk.isEntry && chunk.name === 'entry');
 		if (!entryFile) return {
 			entryJs: null,
 			css: [],
 			modulePreloads: [],
 		};
 
-		const seenChunkIds = new Set<string>();
-		const cssFiles = new Set<string>();
+		const cssFiles = new Set(entryFile.css);
 		const modulePreloads = new Set<string>();
 
-		if (entryFile.css) {
-			entryFile.css.forEach((css) => cssFiles.add(css));
-		}
+		function collectImports(chunk: ManifestChunk) {
+			for (const importId of chunk.imports ?? []) {
+				const imported = manifest[importId];
+				if (!imported || imported === entryFile || modulePreloads.has(imported.file)) continue;
+				// Vite の manifest 生成後に LocaleInliner が翻訳を埋め込むため、辞書全体は先読みしない
+				if (imported.name === 'i18n') continue;
 
-		if (entryFile.imports != null && Array.isArray(entryFile.imports)) {
-			function collectImports(imports: string[], recursive = false) {
-				for (const importId of imports) {
-					if (seenChunkIds.has(importId)) continue;
-					seenChunkIds.add(importId);
-
-					const importedChunk = manifest[importId];
-					if (!importedChunk) return;
-
-					if (importedChunk.css) {
-						importedChunk.css.forEach((css) => cssFiles.add(css));
-					}
-
-					if (importedChunk.imports != null && Array.isArray(importedChunk.imports)) {
-						collectImports(importedChunk.imports, true);
-					}
-
-					if (!recursive) {
-						modulePreloads.add(importedChunk.file);
-					}
-				}
+				modulePreloads.add(imported.file);
+				for (const css of imported.css ?? []) cssFiles.add(css);
+				collectImports(imported);
 			}
-
-			collectImports(entryFile.imports);
 		}
+
+		collectImports(entryFile);
 
 		return {
 			entryJs: entryFile.file,
@@ -109,31 +80,28 @@ export class HtmlTemplateService {
 
 	@bindThis
 	private async prepareFrontendAssets() {
-		if (this.frontendAssetsFetched) return;
-		this.frontendAssetsFetched = true;
-
 		const [
 			bootJs,
 			bootCss,
 			embedBootJs,
 			embedBootCss,
 		] = await Promise.all([
-			fsp.readFile(resolve(frontendViteBuilt, 'loader/boot.js'), 'utf-8').catch(() => null),
-			fsp.readFile(resolve(frontendViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
-			fsp.readFile(resolve(frontendEmbedViteBuilt, 'loader/boot.js'), 'utf-8').catch(() => null),
-			fsp.readFile(resolve(frontendEmbedViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
+			fsp.readFile(resolve(this.frontendViteBuilt, 'loader/boot.js'), 'utf-8').catch(() => null),
+			fsp.readFile(resolve(this.frontendViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
+			fsp.readFile(resolve(this.frontendEmbedViteBuilt, 'loader/boot.js'), 'utf-8').catch(() => null),
+			fsp.readFile(resolve(this.frontendEmbedViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
 		]);
 
 		let feViteManifest: Manifest | null = null;
 		let embedFeViteManifest: Manifest | null = null;
 
 		if (this.config.frontendManifestExists) {
-			const manifestContent = await fsp.readFile(resolve(frontendViteBuilt, 'manifest.json'), 'utf-8').catch(() => null);
+			const manifestContent = await fsp.readFile(resolve(this.frontendViteBuilt, 'manifest.json'), 'utf-8').catch(() => null);
 			feViteManifest = manifestContent ? JSON.parse(manifestContent) : null;
 		}
 
 		if (this.config.frontendEmbedManifestExists) {
-			const manifestContent = await fsp.readFile(resolve(frontendEmbedViteBuilt, 'manifest.json'), 'utf-8').catch(() => null);
+			const manifestContent = await fsp.readFile(resolve(this.frontendEmbedViteBuilt, 'manifest.json'), 'utf-8').catch(() => null);
 			embedFeViteManifest = manifestContent ? JSON.parse(manifestContent) : null;
 		}
 
@@ -164,7 +132,10 @@ export class HtmlTemplateService {
 
 	@bindThis
 	public async getCommonData(): Promise<CommonData> {
-		await this.prepareFrontendAssets();
+		await (this.frontendAssetsReady ??= this.prepareFrontendAssets().catch(error => {
+			this.frontendAssetsReady = undefined;
+			throw error;
+		}));
 
 		return {
 			version: this.config.version,
